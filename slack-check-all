@@ -24,7 +24,7 @@ trap "rm -rf $TEMP_DIR" EXIT
 
 # Get all channels user is a member of
 channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
-  "https://slack.com/api/users.conversations?types=public_channel&limit=100")
+  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=100")
 
 if [ "$(echo "$channels" | jq -r '.ok')" != "true" ]; then
   echo "Error: $(echo "$channels" | jq -r '.error')" >&2
