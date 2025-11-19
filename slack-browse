@@ -37,18 +37,37 @@ trap "rm -rf $TEMP_DIR" EXIT
 channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
   "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=100")
 
-channel_list=$(echo "$channels" | jq -r '.channels[]? | select(.is_archived == false) | "\(.id)|\(.name)"' 2>/dev/null)
+# Load important channels list if exists
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMPORTANT_CHANNELS_FILE="$SCRIPT_DIR/.slack-important-channels"
+if [ -f "$IMPORTANT_CHANNELS_FILE" ]; then
+  # Read important channel names (skip comments and empty lines)
+  important_channels=$(grep -v '^#' "$IMPORTANT_CHANNELS_FILE" | grep -v '^$')
+
+  if [ -n "$important_channels" ]; then
+    # Filter channels to only include important ones
+    channel_list=""
+    while IFS= read -r channel_name; do
+      [ -z "$channel_name" ] && continue
+      match=$(echo "$channels" | jq -r --arg name "$channel_name" '.channels[]? | select(.is_archived == false and .name == $name) | "\(.id)|\(.name)"' 2>/dev/null)
+      [ -n "$match" ] && channel_list="${channel_list}${match}"$'\n'
+    done <<< "$important_channels"
+  else
+    # If file is empty, use all channels
+    channel_list=$(echo "$channels" | jq -r '.channels[]? | select(.is_archived == false) | "\(.id)|\(.name)"' 2>/dev/null)
+  fi
+else
+  # If file doesn't exist, use all channels
+  channel_list=$(echo "$channels" | jq -r '.channels[]? | select(.is_archived == false) | "\(.id)|\(.name)"' 2>/dev/null)
+fi
 
 # Collect unread messages in batches to avoid rate limiting
-batch_size=5
+batch_size=20
 batch_count=0
 total_channels=0
 
 while IFS='|' read -r channel_id channel_name; do
   (
-    # Small delay to avoid rate limiting
-    sleep 0.2
-
     channel_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
       "https://slack.com/api/conversations.info?channel=${channel_id}")
 
@@ -89,7 +108,6 @@ while IFS='|' read -r channel_id channel_name; do
   # Wait after every batch
   if [ $((total_channels % batch_size)) -eq 0 ]; then
     wait
-    sleep 1
   fi
 done <<< "$channel_list"
 
