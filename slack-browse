@@ -1,0 +1,127 @@
+#!/bin/bash
+
+set -e
+
+# Check for token environment variable
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
+  echo "SLACK_CHECK_TOKEN is unset" >&2
+  exit 1
+fi
+
+# Check if fzf is installed
+if ! command -v fzf &> /dev/null; then
+  echo "Error: fzf is not installed. Install it with 'brew install fzf'" >&2
+  exit 1
+fi
+
+echo "🔍 Fetching unread messages..."
+echo ""
+
+# Get workspace info
+workspace_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/auth.test")
+team_id=$(echo "$workspace_info" | jq -r '.team_id')
+
+# Create temp directory
+TEMP_DIR=$(mktemp -d)
+trap "rm -rf $TEMP_DIR" EXIT
+
+# Get all channels
+channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=100")
+
+channel_list=$(echo "$channels" | jq -r '.channels[] | select(.is_archived == false) | "\(.id)|\(.name)"')
+
+# Collect unread messages in parallel
+while IFS='|' read -r channel_id channel_name; do
+  (
+    channel_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+      "https://slack.com/api/conversations.info?channel=${channel_id}")
+
+    last_read=$(echo "$channel_info" | jq -r '.channel.last_read // empty')
+    [ -z "$last_read" ] && exit 0
+
+    history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+      "https://slack.com/api/conversations.history?channel=${channel_id}&limit=100")
+
+    # Check if API call was successful
+    if [ "$(echo "$history" | jq -r '.ok // false')" != "true" ]; then
+      exit 0
+    fi
+
+    # Get unread messages with details
+    echo "$history" | jq -r --arg last_read "$last_read" --arg channel_id "$channel_id" --arg channel_name "$channel_name" \
+      '.messages[]? | select(.ts > $last_read and (.subtype == null or .subtype == "" or (.subtype != "channel_join" and .subtype != "channel_leave" and .subtype != "channel_topic" and .subtype != "channel_purpose" and .subtype != "channel_name" and .subtype != "group_join" and .subtype != "group_leave"))) |
+      "\($channel_id)|\($channel_name)|\(.ts)|\(.user // "bot")|\(if .text != "" then .text elif .attachments[0].text then .attachments[0].text elif .attachments[0].fallback then .attachments[0].fallback else "[attachment]" end | gsub("<@[^>]+>"; "") | gsub("<!here>"; "") | gsub("<!channel>"; "") | gsub("<!everyone>"; "") | gsub(":[a-zA-Z0-9_+-]+:"; "") | gsub("\n"; " ") | .[0:100])"' \
+      >> "${TEMP_DIR}/messages.txt" 2>/dev/null || true
+  ) &
+done <<< "$channel_list"
+
+wait
+
+# Check if there are any unread messages
+if [ ! -s "${TEMP_DIR}/messages.txt" ]; then
+  echo "No unread messages! 🎉"
+  exit 0
+fi
+
+# Format for fzf
+cat "${TEMP_DIR}/messages.txt" | while IFS='|' read -r channel_id channel_name ts user text; do
+  # Format: #channel: message preview (convert zenkaku alphanumeric to hankaku)
+  printf "%-30s %s\n" "#${channel_name}" "${text}" | \
+    sed 'y/０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz/' | \
+    sed "s/^/${channel_id}|${ts}|/"
+done > "${TEMP_DIR}/formatted.txt"
+
+# Use fzf to select messages (can select multiple times)
+while true; do
+  result=$(cat "${TEMP_DIR}/formatted.txt" | fzf --ansi --preview-window=hidden \
+    --prompt="Select message ▶ " \
+    --header="↑↓: Navigate | Enter: Open in Slack | Space: Mark as read | Esc: Exit" \
+    --layout=reverse \
+    --delimiter='|' \
+    --with-nth=3.. \
+    --expect=space \
+    --print-query)
+
+  # Parse result
+  key=$(echo "$result" | sed -n '2p')
+  selected=$(echo "$result" | sed -n '3p')
+
+  if [ -z "$selected" ]; then
+    echo "Exited"
+    exit 0
+  fi
+
+  # Extract channel_id and ts
+  channel_id=$(echo "$selected" | cut -d'|' -f1)
+  ts=$(echo "$selected" | cut -d'|' -f2)
+
+  if [ "$key" = "space" ]; then
+    # Mark as read (marks all messages up to this timestamp)
+    result=$(curl -s -X POST -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"channel\":\"${channel_id}\",\"ts\":\"${ts}\"}" \
+      "https://slack.com/api/conversations.mark")
+
+    if [ "$(echo "$result" | jq -r '.ok')" = "true" ]; then
+      # Remove all messages from this channel up to and including this timestamp
+      awk -F'|' -v cid="$channel_id" -v ts="$ts" \
+        '!($1 == cid && $2 <= ts)' \
+        "${TEMP_DIR}/formatted.txt" > "${TEMP_DIR}/formatted.txt.tmp" || true
+      mv "${TEMP_DIR}/formatted.txt.tmp" "${TEMP_DIR}/formatted.txt"
+
+      # Check if list is empty
+      if [ ! -s "${TEMP_DIR}/formatted.txt" ]; then
+        echo "All messages marked as read! 🎉"
+        exit 0
+      fi
+    fi
+  else
+    # Open in Slack app directly (Enter key)
+    message_ts=$(echo "$ts" | tr -d '.')
+    slack_url="slack://channel?team=${team_id}&id=${channel_id}&message=${message_ts}"
+    open "$slack_url"
+    sleep 0.5
+  fi
+done

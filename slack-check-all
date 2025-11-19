@@ -1,0 +1,60 @@
+#!/bin/bash
+
+set -e
+
+# Check for token environment variable
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
+  echo "SLACK_CHECK_TOKEN is unset" >&2
+  exit 1
+fi
+
+echo "Checking unread messages in all channels..."
+echo ""
+
+# Create temp directory for parallel processing
+TEMP_DIR=$(mktemp -d)
+trap "rm -rf $TEMP_DIR" EXIT
+
+# Get all channels user is a member of
+channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=100")
+
+if [ "$(echo "$channels" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$channels" | jq -r '.error')" >&2
+  exit 1
+fi
+
+# Extract active channels
+channel_list=$(echo "$channels" | jq -r '.channels[] | select(.is_archived == false) | "\(.id)|\(.name)"')
+
+# Process channels in parallel
+while IFS='|' read -r channel_id channel_name; do
+  (
+    # Get both channel info and history in one go
+    channel_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+      "https://slack.com/api/conversations.info?channel=${channel_id}")
+
+    last_read=$(echo "$channel_info" | jq -r '.channel.last_read // empty')
+
+    # Skip if never visited
+    [ -z "$last_read" ] && exit 0
+
+    # Get message history
+    history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+      "https://slack.com/api/conversations.history?channel=${channel_id}&limit=100")
+
+    # Count unread (exclude system messages)
+    unread_count=$(echo "$history" | jq --arg last_read "$last_read" \
+      '[.messages[] | select(.ts > $last_read and (.subtype == null or .subtype == "" or (.subtype != "channel_join" and .subtype != "channel_leave" and .subtype != "channel_topic" and .subtype != "channel_purpose" and .subtype != "channel_name" and .subtype != "group_join" and .subtype != "group_leave")))] | length')
+
+    if [ "$unread_count" -gt 0 ]; then
+      echo "📬 #${channel_name}: ${unread_count} unread"
+    fi
+  ) &
+done <<< "$channel_list"
+
+# Wait for all jobs
+wait
+
+echo ""
+echo "Done!"

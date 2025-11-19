@@ -3,7 +3,7 @@
 set -e
 
 # Check for token environment variable
-if [ -z ${SLACK_TOKEN+x} ]; then echo "SLACK_TOKEN is unset" >&2; exit 1;  fi
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then echo "SLACK_CHECK_TOKEN is unset" >&2; exit 1;  fi
 
 # Check for parameter
 if [ "$#" -ne 1 ]
@@ -12,10 +12,32 @@ then
   exit 1
 fi
 
-# Make API request to get timestamp
-req="https://slack.com/api/channels.info?token=${SLACK_TOKEN}&channel=${1}"
-res=$(curl -s ${req} | jq -r '.channel.latest.ts')
+# Get latest message timestamp
+history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.history?channel=${1}&limit=1")
 
-# Make API request to mark read at timestamp
-req="https://slack.com/api/channels.mark?token=${SLACK_TOKEN}&channel=${1}&ts=${res}"
-curl -s ${req} > /dev/null
+# Check if API call was successful
+if [ "$(echo "$history" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$history" | jq -r '.error')" >&2
+  exit 1
+fi
+
+latest_ts=$(echo "$history" | jq -r '.messages[0].ts // empty')
+
+if [ -z "$latest_ts" ]; then
+  echo "No messages to mark as read" >&2
+  exit 0
+fi
+
+# Mark as read
+result=$(curl -s -X POST -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"channel\":\"${1}\",\"ts\":\"${latest_ts}\"}" \
+  "https://slack.com/api/conversations.mark")
+
+if [ "$(echo "$result" | jq -r '.ok')" = "true" ]; then
+  echo "Marked as read"
+else
+  echo "Error: $(echo "$result" | jq -r '.error')" >&2
+  exit 1
+fi

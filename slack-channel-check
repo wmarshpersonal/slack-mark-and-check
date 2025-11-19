@@ -3,7 +3,7 @@
 set -e
 
 # Check for token environment variable
-if [ -z ${SLACK_TOKEN+x} ]; then echo "SLACK_TOKEN is unset" >&2; exit 1;  fi
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then echo "SLACK_CHECK_TOKEN is unset" >&2; exit 1;  fi
 
 # Check for parameter
 if [ "$#" -ne 1 ]
@@ -12,8 +12,24 @@ then
   exit 1
 fi
 
-# Make API request
-req="https://slack.com/api/channels.info?token=${SLACK_TOKEN}&channel=${1}"
-res=$(curl -s ${req} | jq '.channel.unread_count_display')
+# Get channel info including last_read timestamp
+channel_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.info?channel=${1}")
 
-echo $res
+# Check if API call was successful
+if [ "$(echo "$channel_info" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$channel_info" | jq -r '.error')" >&2
+  exit 1
+fi
+
+last_read=$(echo "$channel_info" | jq -r '.channel.last_read // "0"')
+
+# Get message history
+history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.history?channel=${1}&limit=100")
+
+# Count unread messages (messages with ts > last_read)
+unread_count=$(echo "$history" | jq --arg last_read "$last_read" \
+  '[.messages[] | select(.ts > $last_read)] | length')
+
+echo $unread_count

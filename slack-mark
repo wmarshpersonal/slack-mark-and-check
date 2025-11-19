@@ -1,0 +1,63 @@
+#!/bin/bash
+
+set -e
+
+# Check for token environment variable
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
+  echo "SLACK_CHECK_TOKEN is unset" >&2
+  exit 1
+fi
+
+if [ "$#" -ne 1 ]; then
+  echo "Usage: slack-mark <channel_name>" >&2
+  exit 1
+fi
+
+CHANNEL_NAME="$1"
+
+# Find channel by name
+channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=200")
+
+if [ "$(echo "$channels" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$channels" | jq -r '.error')" >&2
+  exit 1
+fi
+
+# Search for channel by name (exclude archived)
+CHANNEL_ID=$(echo "$channels" | jq -r --arg name "$CHANNEL_NAME" \
+  '.channels[] | select(.name == $name and .is_archived == false) | .id')
+
+if [ -z "$CHANNEL_ID" ]; then
+  echo "Channel '#${CHANNEL_NAME}' not found" >&2
+  exit 1
+fi
+
+# Get latest message timestamp
+history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.history?channel=${CHANNEL_ID}&limit=1")
+
+if [ "$(echo "$history" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$history" | jq -r '.error')" >&2
+  exit 1
+fi
+
+latest_ts=$(echo "$history" | jq -r '.messages[0].ts // empty')
+
+if [ -z "$latest_ts" ]; then
+  echo "No messages to mark as read in #${CHANNEL_NAME}" >&2
+  exit 0
+fi
+
+# Mark as read
+result=$(curl -s -X POST -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"channel\":\"${CHANNEL_ID}\",\"ts\":\"${latest_ts}\"}" \
+  "https://slack.com/api/conversations.mark")
+
+if [ "$(echo "$result" | jq -r '.ok')" = "true" ]; then
+  echo "✅ #${CHANNEL_NAME} marked as read"
+else
+  echo "Error: $(echo "$result" | jq -r '.error')" >&2
+  exit 1
+fi

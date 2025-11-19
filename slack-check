@@ -1,0 +1,75 @@
+#!/bin/bash
+
+set -e
+
+# Check for token environment variable
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
+  echo "SLACK_CHECK_TOKEN is unset" >&2
+  exit 1
+fi
+
+# If no parameter, show all unreads
+if [ "$#" -eq 0 ]; then
+  exec slack-check-all
+fi
+
+CHANNEL_NAME="$1"
+
+# Find channel by name
+channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=200")
+
+if [ "$(echo "$channels" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$channels" | jq -r '.error')" >&2
+  exit 1
+fi
+
+# Search for channel by name (exclude archived)
+CHANNEL_ID=$(echo "$channels" | jq -r --arg name "$CHANNEL_NAME" \
+  '.channels[] | select(.name == $name and .is_archived == false) | .id')
+
+if [ -z "$CHANNEL_ID" ]; then
+  echo "Channel '#${CHANNEL_NAME}' not found" >&2
+  exit 1
+fi
+
+# Get channel info
+channel_info=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.info?channel=${CHANNEL_ID}")
+
+if [ "$(echo "$channel_info" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$channel_info" | jq -r '.error')" >&2
+  exit 1
+fi
+
+last_read=$(echo "$channel_info" | jq -r '.channel.last_read // empty')
+
+# Check if last_read exists
+if [ -z "$last_read" ]; then
+  echo "📬 #${CHANNEL_NAME}: No read history (never visited)"
+  exit 0
+fi
+
+# Get message history
+history=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  "https://slack.com/api/conversations.history?channel=${CHANNEL_ID}&limit=100")
+
+if [ "$(echo "$history" | jq -r '.ok')" != "true" ]; then
+  echo "Error: $(echo "$history" | jq -r '.error')" >&2
+  exit 1
+fi
+
+# Count and show unread messages (exclude only system messages like join/leave)
+unread_count=$(echo "$history" | jq --arg last_read "$last_read" \
+  '[.messages[] | select(.ts > $last_read and (.subtype == null or .subtype == "" or (.subtype != "channel_join" and .subtype != "channel_leave" and .subtype != "channel_topic" and .subtype != "channel_purpose" and .subtype != "channel_name" and .subtype != "group_join" and .subtype != "group_leave")))] | length')
+
+echo "📬 #${CHANNEL_NAME}: ${unread_count} unread"
+
+# Show recent unread messages if any
+if [ "$unread_count" -gt 0 ]; then
+  echo ""
+  echo "Recent messages:"
+  echo "$history" | jq -r --arg last_read "$last_read" \
+    '[.messages[] | select(.ts > $last_read and (.subtype == null or .subtype == "" or (.subtype != "channel_join" and .subtype != "channel_leave" and .subtype != "channel_topic" and .subtype != "channel_purpose" and .subtype != "channel_name" and .subtype != "group_join" and .subtype != "group_leave")))] | reverse | .[:5] | .[] |
+    "  - \(.user // "bot"): \(.text // "[attachment]")"' | head -20
+fi
