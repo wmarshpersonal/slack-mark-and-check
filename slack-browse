@@ -4,8 +4,15 @@ set -e
 
 # Check for token environment variable
 if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
-  echo "SLACK_CHECK_TOKEN is unset" >&2
-  exit 1
+  # Try to load from .zshrc
+  if [ -f ~/.zshrc ]; then
+    export SLACK_CHECK_TOKEN=$(grep "export SLACK_CHECK_TOKEN=" ~/.zshrc | head -1 | cut -d'"' -f2)
+  fi
+
+  if [ -z "$SLACK_CHECK_TOKEN" ]; then
+    echo "SLACK_CHECK_TOKEN is unset" >&2
+    exit 1
+  fi
 fi
 
 # Check if fzf is installed
@@ -28,9 +35,9 @@ trap "rm -rf $TEMP_DIR" EXIT
 
 # Get all channels
 channels=$(curl -s -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
-  "https://slack.com/api/users.conversations?types=public_channel,private_channel&limit=100")
+  "https://slack.com/api/users.conversations?types=public_channel&limit=100")
 
-channel_list=$(echo "$channels" | jq -r '.channels[] | select(.is_archived == false) | "\(.id)|\(.name)"')
+channel_list=$(echo "$channels" | jq -r '.channels[]? | select(.is_archived == false) | "\(.id)|\(.name)"' 2>/dev/null)
 
 # Collect unread messages in parallel
 while IFS='|' read -r channel_id channel_name; do
@@ -49,11 +56,11 @@ while IFS='|' read -r channel_id channel_name; do
       exit 0
     fi
 
-    # Get unread messages with details
-    echo "$history" | jq -r --arg last_read "$last_read" --arg channel_id "$channel_id" --arg channel_name "$channel_name" \
+    # Get unread messages with details (suppress all errors)
+    echo "$history" 2>/dev/null | jq -r --arg last_read "$last_read" --arg channel_id "$channel_id" --arg channel_name "$channel_name" \
       '.messages[]? | select(.ts > $last_read and (.subtype == null or .subtype == "" or (.subtype != "channel_join" and .subtype != "channel_leave" and .subtype != "channel_topic" and .subtype != "channel_purpose" and .subtype != "channel_name" and .subtype != "group_join" and .subtype != "group_leave"))) |
-      "\($channel_id)|\($channel_name)|\(.ts)|\(.user // "bot")|\(if .text != "" then .text elif .attachments[0].text then .attachments[0].text elif .attachments[0].fallback then .attachments[0].fallback else "[attachment]" end | gsub("<@[^>]+>"; "") | gsub("<!here>"; "") | gsub("<!channel>"; "") | gsub("<!everyone>"; "") | gsub(":[a-zA-Z0-9_+-]+:"; "") | gsub("\n"; " ") | .[0:100])"' \
-      >> "${TEMP_DIR}/messages.txt" 2>/dev/null || true
+      "\($channel_id)|\($channel_name)|\(.ts)|\(.user // "bot")|\(if .text != "" then .text elif .attachments[0].text then .attachments[0].text elif .attachments[0].fallback then .attachments[0].fallback else "[attachment]" end | gsub("<@[^>]+>"; "") | gsub("<!here>"; "") | gsub("<!channel>"; "") | gsub("<!everyone>"; "") | gsub(":[a-zA-Z0-9_+-]+:"; "") | gsub("\n"; " ") | .[0:100])"' 2>/dev/null \
+      >> "${TEMP_DIR}/messages.txt" 2>&1 || true
   ) &
 done <<< "$channel_list"
 

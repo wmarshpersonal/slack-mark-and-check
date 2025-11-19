@@ -1,0 +1,44 @@
+#!/bin/bash
+
+set -e
+
+# Check for token environment variable
+if [ -z ${SLACK_CHECK_TOKEN+x} ]; then
+  # Try to load from .zshrc
+  if [ -f ~/.zshrc ]; then
+    export SLACK_CHECK_TOKEN=$(grep "export SLACK_CHECK_TOKEN=" ~/.zshrc | head -1 | cut -d'"' -f2)
+  fi
+
+  if [ -z "$SLACK_CHECK_TOKEN" ]; then
+    echo "SLACK_CHECK_TOKEN is unset" >&2
+    exit 1
+  fi
+fi
+
+# todo管理チャンネルのID
+TODO_CHANNEL_ID="C0885267JA2"
+
+# Check if message is provided
+if [ "$#" -eq 0 ]; then
+  echo "Usage: slack-post <message>" >&2
+  echo "Example: slack-post 明日の会議の準備をする" >&2
+  exit 1
+fi
+
+# Get all arguments as the message
+MESSAGE="$*"
+
+# Post message to Slack (escape message for JSON)
+escaped_message=$(echo "$MESSAGE" | jq -Rs .)
+result=$(curl -s -X POST -H "Authorization: Bearer ${SLACK_CHECK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"channel\":\"${TODO_CHANNEL_ID}\",\"text\":${escaped_message}}" \
+  "https://slack.com/api/chat.postMessage")
+
+if [ "$(echo "$result" | jq -r '.ok')" = "true" ]; then
+  echo "✅ Posted to #todo管理: ${MESSAGE}"
+else
+  error=$(echo "$result" | jq -r '.error')
+  echo "❌ Failed to post: ${error}" >&2
+  exit 1
+fi
